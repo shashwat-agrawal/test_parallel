@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+import sys
+sys.dont_write_bytecode = True
+
+import os
+sys.path = [os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'lib')] + sys.path
+
+import argparse
+import json
+import multiprocessing
+import prettytable
+import psutil
+import re
+import signal
+import subprocess
+import time
+import uuid
+
+def signal_handler(sig, frame):
+    parent = psutil.Process(os.getpid())
+    def kill_process(parent):
+        for child in parent.children():
+            kill_process(child)
+        parent.kill()
+    kill_process(parent)
+signal.signal(signal.SIGINT, signal_handler)
+
+def mkpath_tree_fatal(inpath, struct):
+    if isinstance(struct, dict):
+        os.makedirs(inpath)
+        for subdir in sorted(struct.keys()):
+            mkpath_tree_fatal(os.path.join(inpath, subdir), struct[subdir])
+    elif isinstance(struct, list) or isinstance(struct, str):
+        os.makedirs(os.path.dirname(inpath))
+        file_text = ''
+        if isinstance(struct, list):
+            file_text = struct.join('\n')
+        else:
+            file_text = struct
+        with open(inpath, 'w') as fp:
+            fp.write(file_text)
+    return
+
+arg_parser = argparse.ArgumentParser(
+    prog        = os.path.basename(__file__),
+    description = 'run make targets in parallel'
+)
+arg_parser.add_argument('--target',
+    action      = 'append',
+    dest        = 'target',
+    required    = True,
+    help        = 'Make target name',
+)
+
+arg_parser.add_argument('--test_base',
+    type        = str,
+    action      = 'store',
+    dest        = 'test_base',
+    required    = True,
+    help        = 'All run directories will be created here.',
+)
+
+arg_parser.add_argument('--check_frequency',
+    type    = int,
+    action  = 'store',
+    dest    = 'check_frequency',
+    default = 30,
+    help    = 'Check for results in every this seconds (default 30)',
+)
+
+args = arg_parser.parse_args()
+args = vars(args)
+
+if len(args['target']) != len(set(args['target'])):
+    raise Exception('duplicate targets found to be run. Please check')
+
+TESTDIR = os.path.join(args['test_base'], os.path.basename(__file__), re.sub('-', '', uuid.uuid4().hex))
+mkpath_tree_fatal(TESTDIR, {})
+
+RESULTS_DICT = {}
+for target in args['target']:
+    RESULTS_DICT[target] = {}
+
+def run_target(target):
+    global TESTDIR
+    target_directory = os.path.join(TESTDIR, target)
+    mkpath_tree_fatal(target_directory, {})
+
+    output_file = os.path.join(target_directory, 'output')
+    output = open(output_file, 'w')
+
+    start_time = time.time()
+    cp = subprocess.run(f'make {target}', shell = True, stdout = output, stderr = output)
+    end_time = time.time()
+
+    output.close()
+
+    return json.dumps({
+        'directory':    target_directory,
+        'output':       output_file,
+        'exit_code':    cp.returncode,
+        'run_time':     int(end_time - start_time),
+    })
+
+def error_callback(e):
+    print(e)
+
+max_process = 10
+if len(args['target']) < 10:
+    max_process = len(args['target'])
+pool = multiprocessing.Pool(processes = max_process)
+results = [{'target': target, 'async_result': pool.apply_async(run_target, (target,), error_callback=error_callback)} for target in args['target']]
+
+completed_results = []
+exit_code = 0
+num_failed = 0
+while len(results) > 0:
+    completed_index = []
+    for result_index in range(0, len(results)):
+        if results[result_index]['async_result'].ready():
+            completed_index.append(result_index)
+            target = results[result_index]['target']
+            target_result_dict = json.loads(results[result_index]['async_result'].get())
+            RESULTS_DICT[target] = target_result_dict
+            if target_result_dict['exit_code'] != 0:
+                print('target %s failed. See: %s' % (target, RESULTS_DICT[target]['directory']))
+                exit_code = 1
+                num_failed += 1
+
+    if len(completed_index) > 0:
+        completed_index.reverse()
+        for index in completed_index:
+            completed_results.append(results[index])
+            results.pop(index)
+
+    print('[%s] Tests run/done/total: (%d/%d/%d)' % (time.strftime('%Y-%m-%d %H:%M:%S', time.localtime()), len(results), len(completed_results), len(args['target'])))
+    if len(results) > 0:
+        for x in range(args['check_frequency']):
+            time.sleep(1)
+
+pool.terminate()
+print()
+
+print('--- RESULTS ---')
+pt = prettytable.PrettyTable(['target', 'run time (s)'])
+pt.align['target'] = 'l'
+pt.align['run time (s)'] = 'r'
+for target in args['target']:
+    if RESULTS_DICT[target]['exit_code'] == 0:
+        pt.add_row([target, RESULTS_DICT[target]['run_time']])
+print(pt)
+print()
+
+if num_failed > 0:
+    failed_pt = prettytable.PrettyTable(['target', 'directory'])
+    failed_pt.align = 'l'
+    for target in args['target']:
+        if RESULTS_DICT[target]['exit_code'] != 0:
+            failed_pt.add_row([target, RESULTS_DICT[target]['directory']])
+    print('--- FAILED RESULTS ---')
+    print(failed_pt)
+    print()
+
+targets_by_runtime = []
+for target in RESULTS_DICT.keys():
+    if RESULTS_DICT[target]['exit_code'] != 0:
+        continue
+    targets_by_runtime.append({
+        'name': target,
+        'directory': RESULTS_DICT[target]['directory'],
+        'run_time': RESULTS_DICT[target]['run_time'],
+    })
+targets_by_runtime = sorted(targets_by_runtime, key = lambda x: x['run_time'], reverse = True)
+
+if len(targets_by_runtime) > 5:
+    targets_by_runtime = targets_by_runtime[:5]
+
+if len(targets_by_runtime) > 0:
+    pt = prettytable.PrettyTable(['test', 'directory', 'run_time'])
+    pt.align = 'l'
+    pt.align['run_time'] = 'r'
+    for entry in targets_by_runtime:
+        pt.add_row([entry['name'], entry['directory'], entry['run_time']])
+    print('--- LONGEST RUNNING TESTS ---')
+    print(pt)
+    print()
+
+print(f'{num_failed} tests/targets failed')
+sys.exit(exit_code)
